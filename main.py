@@ -1,78 +1,77 @@
-"""Write the 3 December 2026 front page to the grader's output path.
+"""Copy the finished 3 December 2026 front page to the grader's output path.
 
-The finished image is committed in this repository under assets/entry.png.
-This script reads those bytes, checks they form one complete PNG inside
-the competition's limits, and writes an identical copy to the location the
-grader reads. It uses only the standard library, touches no network, and
-is deterministic: the same committed image always produces the same output file."""
+The image lives in this repository at assets/entry.png. This program
+verifies it is one whole PNG inside the competition's limits, then
+writes the exact same bytes where the grader reads them. Standard
+library only, no network, and every run writes identical bytes."""
 
+import hashlib
+import os
 import pathlib
-from hashlib import sha256
-from os import environ
-from zlib import crc32
+import struct
+import zlib
 
-MAX_BYTES = 1_048_576
-MAX_SIDE = 1_024
-MAGIC = b"\x89PNG\r\n\x1a\n"
-SOURCE = pathlib.Path(__file__).resolve().parent / "assets" / "entry.png"
-
-
-def refuse(reason):
-    raise SystemExit("entry refused: " + reason)
+BYTE_CAP = 1_048_576
+SIDE_CAP = 1_024
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+IMAGE_PATH = pathlib.Path(__file__).resolve().parent / "assets" / "entry.png"
 
 
-def destination():
-    folder = pathlib.Path(environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+def fail(message):
+    raise SystemExit("entry refused: " + message)
+
+
+def out_file():
+    folder = pathlib.Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
     folder.mkdir(parents=True, exist_ok=True)
     return folder / "entry.png"
 
 
-def check_png(blob):
-    """Confirm blob is one whole PNG inside the size limits, and return its (width, height)."""
-    if len(blob) < 8 or blob[:8] != MAGIC:
-        refuse("committed image is not a PNG")
-    if len(blob) > MAX_BYTES:
-        refuse(f"committed image is {len(blob)} bytes, over the 1 MiB cap")
-    if blob[12:16] != b"IHDR":
-        refuse("committed image has no IHDR chunk")
-    width = int.from_bytes(blob[16:20], "big")
-    height = int.from_bytes(blob[20:24], "big")
-    if width < 1 or height < 1 or width > MAX_SIDE or height > MAX_SIDE:
-        refuse(f"committed image is {width}x{height}, outside the limits")
-    # Walk the chunks, checking every CRC and that the file ends cleanly.
-    cursor = 8
-    closed = False
-    while not closed and cursor + 8 <= len(blob):
-        size = int.from_bytes(blob[cursor:cursor + 4], "big")
-        kind = blob[cursor + 4:cursor + 8]
-        stop = cursor + 12 + size
-        if stop > len(blob):
-            refuse(f"committed image cuts off inside its {kind!r} chunk")
-        expected = int.from_bytes(blob[cursor + 8 + size:stop], "big")
-        if crc32(kind + blob[cursor + 8:cursor + 8 + size]) != expected:
-            refuse(f"committed image has a bad CRC in its {kind!r} chunk")
-        cursor = stop
-        closed = kind == b"IEND"
-    if not closed or cursor != len(blob):
-        refuse("committed image does not end with a clean IEND chunk")
-    return (width, height)
+def validate_png(data):
+    """Check data is one complete PNG within the limits; return (width, height)."""
+    if len(data) < 8 or data[:8] != PNG_SIG:
+        fail("committed image is not a PNG")
+    if len(data) > BYTE_CAP:
+        fail(f"committed image is {len(data)} bytes, over the 1 MiB cap")
+    if data[12:16] != b"IHDR":
+        fail("committed image has no IHDR chunk")
+    width, height = struct.unpack(">II", data[16:24])
+    if not 1 <= width <= SIDE_CAP or not 1 <= height <= SIDE_CAP:
+        fail(f"committed image is {width}x{height}, outside the limits")
+    pos, seen_end = 8, False
+    while not seen_end:
+        if pos + 8 > len(data):
+            fail("committed image ends in the middle of a chunk header")
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if end > len(data):
+            fail(f"committed image cuts off inside its {kind!r} chunk")
+        stored_crc = struct.unpack(">I", data[pos + 8 + length:end])[0]
+        if zlib.crc32(kind + data[pos + 8:pos + 8 + length]) != stored_crc:
+            fail(f"committed image has a bad CRC in its {kind!r} chunk")
+        pos = end
+        seen_end = kind == b"IEND"
+    if pos != len(data):
+        fail("committed image has trailing bytes after its IEND chunk")
+    return width, height
 
 
-def run():
-    if not SOURCE.is_file():
-        refuse("committed image missing: " + str(SOURCE))
-    blob = SOURCE.read_bytes()
-    width, height = check_png(blob)
-    digest = sha256(blob).hexdigest()
-    target = destination()
-    target.write_bytes(blob)
-    written = target.read_bytes()
-    if sha256(written).hexdigest() != digest:
-        refuse("the written file differs from the committed image")
-    print(f"entry.png: {width}x{height}, {len(blob)} bytes, sha256={digest}")
-    print(f"copied {SOURCE.name} to {target}")
+def main():
+    if not IMAGE_PATH.is_file():
+        fail("committed image missing: " + str(IMAGE_PATH))
+    data = IMAGE_PATH.read_bytes()
+    width, height = validate_png(data)
+    digest = hashlib.sha256(data).hexdigest()
+    target = out_file()
+    target.write_bytes(data)
+    if target.stat().st_size != len(data):
+        fail(f"wrote {target.stat().st_size} bytes, expected {len(data)}")
+    if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+        fail("the written file differs from the committed image")
+    print(f"entry.png: {width}x{height}, {len(data)} bytes, sha256={digest}")
+    print(f"copied {IMAGE_PATH.name} to {target}")
 
 
-_MAIN = __name__ == "__main__"
-if _MAIN:
-    raise SystemExit(run())
+if __name__ == "__main__":
+    main()
